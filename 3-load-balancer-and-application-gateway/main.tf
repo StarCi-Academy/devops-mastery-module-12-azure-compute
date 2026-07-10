@@ -42,6 +42,37 @@ resource "azurerm_subnet" "appgw" {
   address_prefixes     = ["10.0.2.0/24"]
 }
 
+# The Standard SKU Load Balancer is SECURE BY DEFAULT: Internet inbound is dropped
+# unless a Network Security Group explicitly permits it. Without this NSG the L4
+# public IP would time out (the App Gateway reaches the same VMs over the VNet, so
+# it works regardless). Rule allows HTTP :80 from the Internet; the platform default
+# AllowAzureLoadBalancerInBound covers the health probe and AllowVnetInBound covers
+# the App Gateway -> backend traffic.
+resource "azurerm_network_security_group" "backend" {
+  name                = "starci-backend-nsg"
+  resource_group_name = azurerm_resource_group.lab.name
+  location            = azurerm_resource_group.lab.location
+
+  security_rule {
+    name                       = "allow-http-inbound"
+    priority                   = 100
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "80"
+    source_address_prefix      = "Internet"
+    destination_address_prefix = "*"
+  }
+
+  tags = local.common_tags
+}
+
+resource "azurerm_subnet_network_security_group_association" "backend" {
+  subnet_id                 = azurerm_subnet.backend.id
+  network_security_group_id = azurerm_network_security_group.backend.id
+}
+
 # ---------------------------------------------------------------------------
 # Two backend Linux VMs. Each runs a tiny web server. In a real lab cloud-init
 # would label them "app" and "api" so path routing is observable.
@@ -88,15 +119,24 @@ resource "azurerm_linux_virtual_machine" "backend" {
     version   = "latest"
   }
 
-  # cloud-init installs nginx and serves the VM index so health probes pass and
-  # round-robin is observable. Heredoc kept inline for a single-file lesson.
+  # cloud-init installs nginx and serves "hello from backend-N" on EVERY path so
+  # both load balancers are observable: the L4 LB round-robins any path, and the
+  # App Gateway forwards /app/ and /api/ un-stripped — a root-only index would 404
+  # there. A catch-all `location /` returning the VM name makes routing visible.
   custom_data = base64encode(<<-CLOUDINIT
     #cloud-config
     package_update: true
     packages: [nginx]
+    write_files:
+      - path: /etc/nginx/sites-available/default
+        content: |
+          server {
+            listen 80 default_server;
+            location / { return 200 "hello from backend-${count.index}\n"; }
+          }
     runcmd:
-      - echo "hello from backend-${count.index}" > /var/www/html/index.html
       - systemctl enable --now nginx
+      - systemctl restart nginx
   CLOUDINIT
   )
 
